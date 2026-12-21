@@ -60,7 +60,7 @@ static BOOL gRSBSecure = NO;
     NSInteger _sceneRetries;
     NSString *_lastFingerprint;
 
-    BOOL _enabled, _fake, _lockScreen, _hideCaptured;
+    BOOL _enabled, _fake, _lockScreen, _hideCaptured, _hideInCC;
     NSInteger _mask, _theme;
     NSString *_carrier;
     NSMapTable<UIView *, NSNumber *> *_originalAlpha;
@@ -94,7 +94,8 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
     CFPreferencesAppSynchronize(RSB_DOMAIN);
     _enabled = RSBPrefInt(@"enabled", 1) != 0;
     _fake = RSBPrefInt(@"fakeData", 0) != 0;
-    _lockScreen = RSBPrefInt(@"showOnLockScreen", 0) != 0;
+    _lockScreen = RSBPrefInt(@"showOnLockScreen", 1) != 0;
+    _hideInCC = RSBPrefInt(@"hideInControlCenter", 0) != 0;
     _hideCaptured = RSBPrefInt(@"hideWhenCaptured", 0) != 0;
     _mask = RSBPrefInt(@"maskMode", RSBMaskHideNative);
     if (_mask < RSBMaskNone || _mask > RSBMaskHideNative) _mask = RSBMaskHideNative;
@@ -102,8 +103,8 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
     _theme = RSBPrefInt(@"theme", 0);
     id c = RSBPref(@"carrierText");
     _carrier = [c isKindOfClass:NSString.class] ? c : @"";
-    RSBLogI(@"reglages : actif=%d factice=%d masque=%ld theme=%ld verrou=%d capture=%d",
-            _enabled, _fake, (long)_mask, (long)_theme, _lockScreen, _hideCaptured);
+    RSBLogI(@"reglages : actif=%d factice=%d masque=%ld theme=%ld verrou=%d capture=%d cc=%d",
+            _enabled, _fake, (long)_mask, (long)_theme, _lockScreen, _hideCaptured, _hideInCC);
     _lastFingerprint = nil;
 
     // L'option écran verrouillé impose de recréer la fenêtre.
@@ -167,7 +168,9 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
     gRSBSecure = _lockScreen;
     _window = [[RSBWindow alloc] initWithWindowScene:scene];
     _window.frame = scene.screen.bounds;
-    _window.windowLevel = UIWindowLevelStatusBar + 100.0; // à ajuster sur appareil
+    // Au-dessus du volet de notifications et de l'écran verrouillé (fenêtres SpringBoard) :
+    // sans ça, la barre native réapparaîtrait dans ces menus. Sans interaction, donc sans risque tactile.
+    _window.windowLevel = UIWindowLevelAlert + 10000.0;
     _window.userInteractionEnabled = NO;
     _window.backgroundColor = UIColor.clearColor;
     _window.rootViewController = [RSBRootController new];
@@ -199,9 +202,25 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
     if (!cls || ![cls isSubclassOfClass:UIView.class]) return @[];
     NSMutableArray *found = [NSMutableArray array];
     NSMutableArray<NSString *> *seen = [NSMutableArray array];
+    // Les barres de SpringBoard vivent souvent dans des fenêtres internes, absentes de
+    // scene.windows : on ajoute +[UIWindow allWindowsIncludingInternalWindows:onlyVisibleWindows:]
+    // (vu dans les headers 17.0.3, signature vérifiée avant l'appel).
+    NSMutableOrderedSet<UIWindow *> *windows = [NSMutableOrderedSet orderedSet];
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+        if ([scene isKindOfClass:UIWindowScene.class])
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) [windows addObject:w];
+    }
+    SEL allSel = NSSelectorFromString(@"allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+    if ([UIWindow respondsToSelector:allSel]) {
+        NSMethodSignature *sig = [UIWindow methodSignatureForSelector:allSel];
+        if (sig && sig.numberOfArguments == 4 && sig.methodReturnType[0] == '@') {
+            id all = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(UIWindow.class, allSel, YES, NO);
+            if ([all isKindOfClass:NSArray.class])
+                for (id w in all) if ([w isKindOfClass:UIWindow.class]) [windows addObject:w];
+        }
+    }
+    {
+        for (UIWindow *w in windows) {
             if (w == _window) continue;
             NSUInteger before = found.count;
             [self collectViewsOfClass:cls in:w depth:0 into:found];
@@ -292,6 +311,7 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
 - (void)logSymbols {
     NSDictionary<NSString *, NSString *> *probes = @{
         @"SBTelephonyManager": @"telephonyStateProvider",
+        @"STWifiStatusDomain": @"data",
         @"CoreTelephonyClient": @"getSignalStrengthInfo:error:",
         @"SBWiFiManager": @"signalStrengthBars",
         @"_UIStatusBar": @"currentAggregatedData",
@@ -336,9 +356,9 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
 
     // Vus en 17.0.3, À VÉRIFIER SUR APPAREIL en 17.4.1.
     // Si le symbole manque, elles valent NO (aucun crash, pas de masquage).
-    if (RSBReadPrivateBool(@"SBControlCenterController", @"sharedInstanceIfExists", @"isVisible"))
+    if (_hideInCC && RSBReadPrivateBool(@"SBControlCenterController", @"sharedInstanceIfExists", @"isVisible"))
         return @"Control Center";
-    if (RSBReadPrivateBool(@"SBReachabilityManager", @"sharedInstance", @"reachabilityModeActive"))
+    if (_hideInCC && RSBReadPrivateBool(@"SBReachabilityManager", @"sharedInstance", @"reachabilityModeActive"))
         return @"Reachability";
     if (!_lockScreen &&
         RSBReadPrivateBool(@"SBLockScreenManager", @"sharedInstanceIfExists", @"isUILocked"))
@@ -486,7 +506,7 @@ static void RSBStart(void) {
             RSBLogI(@"kill switch present au lancement : overlay en attente");
         }
         NSInteger failures = RSBBootFailures();
-        RSBLogI(@"---- chargement 0.4.1, %@ ----", NSProcessInfo.processInfo.operatingSystemVersionString);
+        RSBLogI(@"---- chargement 0.4.3, %@ ----", NSProcessInfo.processInfo.operatingSystemVersionString);
         if (failures > 0)
             RSBLogE(@"%ld demarrage(s) precedent(s) non stabilise(s) : voir CrashReporter", (long)failures);
         if (!RSBArmBootSentinel()) {

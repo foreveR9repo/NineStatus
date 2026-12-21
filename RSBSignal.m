@@ -161,7 +161,27 @@ static NSString *gLastTelephonyLog;
     });
 }
 
+static NSString *gLastWifiLog;
+
+// iOS 17 : la barre lit STWifiStatusDomain (via SBTelephonyManager.wifiDomain.data).
+// L'ancien SBWiFiManager peut rester à 0 barre : c'est ce qui donnait « toujours 1 ».
+- (NSInteger)wifiLevelFromStatusDomain {
+    Class tcls = NSClassFromString(@"SBTelephonyManager");
+    id manager = (tcls && RSBCan(tcls, NSSelectorFromString(@"sharedTelephonyManager"), 0, "@"))
+        ? RSBObject(tcls, @"sharedTelephonyManager") : nil;
+    id data = RSBObject(RSBObject(manager, @"wifiDomain"), @"data");
+    if (!data || !RSBCan(data, NSSelectorFromString(@"signalStrengthBars"), 0, "qQ")) return -1;
+    BOOL active = RSBBool(data, @"isWifiActive");
+    NSInteger bars = RSBInteger(data, @"signalStrengthBars");
+    NSString *line = [NSString stringWithFormat:@"wifi domaine : actif=%d barres=%ld", active, (long)bars];
+    if (![line isEqualToString:gLastWifiLog]) { gLastWifiLog = line; RSBLogI(@"%@", line); }
+    if (!active) return 0;
+    return MAX(0, MIN(3, bars));
+}
+
 - (NSInteger)wifiLevel {
+    NSInteger fromDomain = [self wifiLevelFromStatusDomain];
+    if (fromDomain >= 0) return fromDomain;
     Class cls = NSClassFromString(@"SBWiFiManager");
     id manager = cls ? RSBObject(cls, @"sharedInstance") : nil;
     if (!RSBCan(manager, NSSelectorFromString(@"isAssociated"), 0, "Bc")) return -1;
