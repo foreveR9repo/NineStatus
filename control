@@ -1,0 +1,9 @@
+Package: com.raphetsoso.ninestatus
+Name: NineStatus
+Version: 0.3.1
+Architecture: iphoneos-arm64
+Description: Barre de statut retro (style iOS 7-10) en overlay isole, sans hook.
+Maintainer: raphetsoso
+Author: raphetsoso
+Section: Tweaks
+Depends: mobilesubstrate, preferenceloader, firmware (>= 16.0), firmware (<< 18.0)
