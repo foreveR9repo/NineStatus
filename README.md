@@ -1,4 +1,4 @@
-# NineStatus 0.3.1
+# NineStatus 0.4.1
 
 Par **raphetsoso**.
 
@@ -44,7 +44,7 @@ Un symbole absent donne : option sans effet (lectures privées) ou overlay masqu
 (mode 2 sans `_UIStatusBar`). Le mode 2 suppose que les barres visibles vivent dans
 SpringBoard ; à confirmer, y compris dans les apps.
 
-Limites connues : en mode verrouillage désactivé, si `isUILocked` manque, l'overlay
+Limites connues : dans une app plein écran qui masque la barre iOS (vidéo), l'overlay reste affiché ;  en mode verrouillage désactivé, si `isUILocked` manque, l'overlay
 n'est pas masqué ; la rotation en app (iPad) est à tester ; le mode 2 restaure
 `alpha = 1.0` ; en paysage, l'overlay est masqué sur iPhone.
 

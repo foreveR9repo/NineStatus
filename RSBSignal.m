@@ -24,7 +24,7 @@ static BOOL RSBBool(id target, NSString *name) {
 // int ('i') ou long long ('q').
 static NSInteger RSBInteger(id target, NSString *name) {
     SEL sel = NSSelectorFromString(name);
-    if (RSBCan(target, sel, 0, "q")) return (NSInteger)((long long (*)(id, SEL))objc_msgSend)(target, sel);
+    if (RSBCan(target, sel, 0, "qQ")) return (NSInteger)((long long (*)(id, SEL))objc_msgSend)(target, sel);
     if (RSBCan(target, sel, 0, "i")) return ((int (*)(id, SEL))objc_msgSend)(target, sel);
     return -1;
 }
@@ -42,6 +42,43 @@ static NSInteger RSBScaleToDots(NSInteger bars, NSInteger max) {
     id _client;           // CoreTelephonyClient, utilisé uniquement sur _queue
     BOOL _pending;        // thread principal
     CFTimeInterval _last; // thread principal
+}
+
+static NSString *gLastTelephonyLog;
+
++ (BOOL)readTelephonyDots:(NSInteger *)dots carrier:(NSString **)carrier {
+    *dots = -1;
+    *carrier = nil;
+    Class cls = NSClassFromString(@"SBTelephonyManager");
+    id manager = (cls && RSBCan(cls, NSSelectorFromString(@"sharedTelephonyManager"), 0, "@"))
+        ? RSBObject(cls, @"sharedTelephonyManager") : nil;
+    id provider = RSBObject(manager, @"telephonyStateProvider");
+    SEL slotSel = NSSelectorFromString(@"subscriptionInfoForSlot:");
+    if (!provider || !RSBCan(provider, slotSel, 1, "@")) return NO;
+
+    // Slots 1 et 2 : celui qui porte les données, sinon celui qui a le plus de barres.
+    id best = nil;
+    NSInteger bestScore = -1;
+    for (long long slot = 1; slot <= 2; slot++) {
+        id info = ((id (*)(id, SEL, long long))objc_msgSend)(provider, slotSel, slot);
+        if (!info) continue;
+        NSInteger score = MAX(RSBInteger(info, @"signalStrengthBars"), 0)
+            + (RSBBool(info, @"isProvidingDataConnection") ? 100 : 0)
+            + (RSBBool(info, @"isPreferredForDataConnections") ? 50 : 0);
+        if (score > bestScore) { bestScore = score; best = info; }
+    }
+    if (!best) return NO;
+
+    NSInteger bars = RSBInteger(best, @"signalStrengthBars");
+    NSInteger max = RSBInteger(best, @"maxSignalStrengthBars");
+    id name = RSBObject(best, @"operatorName");
+    if ([name isKindOfClass:NSString.class] && [name length]) *carrier = name;
+    *dots = RSBScaleToDots(bars, max > 0 ? max : 4);
+
+    NSString *line = [NSString stringWithFormat:@"telephonie : barres=%ld max=%ld -> %ld/5, operateur %@",
+                      (long)bars, (long)max, (long)*dots, *carrier ? @"lu" : @"absent"];
+    if (![line isEqualToString:gLastTelephonyLog]) { gLastTelephonyLog = line; RSBLogI(@"%@", line); }
+    return YES;
 }
 
 - (instancetype)init {

@@ -15,7 +15,7 @@ static const NSInteger kRSBMaxSceneRetries = 40; // ~20 s
 
 typedef NS_ENUM(NSInteger, RSBMask) {
     RSBMaskNone = 0,       // test visuel : se superpose à la barre native
-    RSBMaskOpaque = 1,     // bandeau opaque par-dessus (défaut, API publique)
+    RSBMaskOpaque = 1,     // bandeau opaque par-dessus (repli)
     RSBMaskHideNative = 2  // EXPÉRIMENTAL : alpha 0 sur _UIStatusBar
 };
 
@@ -69,6 +69,10 @@ static BOOL gRSBSecure = NO;
     NSString *_hiddenReason;
     BOOL _faulted;
     NSString *_lastWindowSummary;
+    UIVisualEffectView *_blur;
+    CADisplayLink *_link;
+    NSUInteger _frame;
+    NSUInteger _resets;
 }
 
 + (instancetype)shared {
@@ -92,8 +96,8 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
     _fake = RSBPrefInt(@"fakeData", 0) != 0;
     _lockScreen = RSBPrefInt(@"showOnLockScreen", 0) != 0;
     _hideCaptured = RSBPrefInt(@"hideWhenCaptured", 0) != 0;
-    _mask = RSBPrefInt(@"maskMode", RSBMaskOpaque);
-    if (_mask < RSBMaskNone || _mask > RSBMaskHideNative) _mask = RSBMaskOpaque;
+    _mask = RSBPrefInt(@"maskMode", RSBMaskHideNative);
+    if (_mask < RSBMaskNone || _mask > RSBMaskHideNative) _mask = RSBMaskHideNative;
     RSBLogSetVerbose(RSBPrefInt(@"debugLog", 0) != 0);
     _theme = RSBPrefInt(@"theme", 0);
     id c = RSBPref(@"carrierText");
@@ -169,6 +173,10 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
     _window.rootViewController = [RSBRootController new];
     _window.rootViewController.view.userInteractionEnabled = NO;
 
+    _blur = [[UIVisualEffectView alloc] initWithEffect:nil];
+    _blur.userInteractionEnabled = NO;
+    _blur.hidden = YES;
+    [_window.rootViewController.view addSubview:_blur];
     _bar = [[RSBBarView alloc] initWithFrame:CGRectZero];
     [_window.rootViewController.view addSubview:_bar];
     RSBLogI(@"overlay cree, ecran %@", NSStringFromCGRect(_window.frame));
@@ -222,7 +230,59 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
     return _cachedBars.allObjects;
 }
 
+// Applique alpha 0 aux barres natives ; renvoie la couleur de premier plan native.
+- (UIColor *)hideNativeBars:(NSArray<UIView *> *)bars {
+    UIColor *color = nil;
+    for (UIView *v in bars) {
+        if (!color) color = [self nativeForeground:v];
+        if (v.alpha > 0.0) {
+            if (![_originalAlpha objectForKey:v]) [_originalAlpha setObject:@(v.alpha) forKey:v];
+            v.alpha = 0.0;
+        }
+    }
+    return color;
+}
+
+// iOS remet l'alpha de la barre à 1 pendant ses animations (changement d'app,
+// déverrouillage, rotation) : on le corrige à CHAQUE image, pas toutes les 0,5 s.
+- (void)startEnforcing {
+    if (_link) return;
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(enforce:)];
+    _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
+    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    RSBLogD(@"surveillance image par image demarree");
+}
+
+- (void)stopEnforcing {
+    [_link invalidate];
+    _link = nil;
+}
+
+- (void)enforce:(CADisplayLink *)link {
+    if (_faulted) return;
+    @try {
+        for (UIView *v in _originalAlpha.keyEnumerator.allObjects) {
+            BOOL reset = v.alpha != 0.0 || v.layer.opacity != 0.0;
+            if (v.alpha != 0.0) v.alpha = 0.0;
+            // Une animation d'opacité en cours ferait réapparaître la barre malgré alpha 0.
+            if ([v.layer animationForKey:@"opacity"]) { [v.layer removeAnimationForKey:@"opacity"]; reset = YES; }
+            if (reset && (++_resets % 20) == 1)
+                RSBLogD(@"iOS a retabli la barre native (%lu fois), recachee", (unsigned long)_resets);
+        }
+        // Nouvelle instance de barre (changement d'app, rotation) : nouveau balayage ~4 fois/s.
+        if ((++_frame % 15) == 0 && _originalAlpha.count)
+            [self hideNativeBars:[self statusBarsNoOlderThan:0.0]];
+    } @catch (NSException *e) {
+        _faulted = YES;
+        RSBLogE(@"EXCEPTION surveillance, overlay coupe : %@ %@", e.name, e.reason);
+        [self stopEnforcing];
+        _window.hidden = YES;
+        [self restoreNative];
+    }
+}
+
 - (void)restoreNative {
+    [self stopEnforcing];
     for (UIView *v in _originalAlpha.keyEnumerator.allObjects)
         v.alpha = [_originalAlpha objectForKey:v].doubleValue;
     [_originalAlpha removeAllObjects];
@@ -231,6 +291,7 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
 // Rapport au démarrage : ce qui existe réellement sur cet appareil.
 - (void)logSymbols {
     NSDictionary<NSString *, NSString *> *probes = @{
+        @"SBTelephonyManager": @"telephonyStateProvider",
         @"CoreTelephonyClient": @"getSignalStrengthInfo:error:",
         @"SBWiFiManager": @"signalStrengthBars",
         @"_UIStatusBar": @"currentAggregatedData",
@@ -296,8 +357,13 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
     st.time = [_formatter stringFromDate:NSDate.date];
     // Cellulaire : CoreTelephony, sinon barre native.
     // Wi-Fi : SBWiFiManager, sinon barre native, sinon connecté / non connecté.
+    // Ordre : télécom iOS (comme la barre native), CoreTelephony, barre native.
+    NSInteger telDots = -1;
+    NSString *telCarrier = nil;
+    [RSBSignal readTelephonyDots:&telDots carrier:&telCarrier];
+    if (!st.carrier.length && telCarrier.length) st.carrier = telCarrier;
     [_signal refreshCellular];
-    st.cellBars = _signal.cellDots;
+    st.cellBars = telDots >= 0 ? telDots : _signal.cellDots;
     st.wifiLevel = [_signal wifiLevel];
     if (st.cellBars < 0 || st.wifiLevel < 0 || !st.carrier.length) {
         NSArray<UIView *> *bars = [self statusBarsNoOlderThan:5.0];
@@ -343,24 +409,21 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
     if (reason) { [self noteHidden:reason]; [self deactivate]; return; }
 
     UIColor *nativeColor = nil;
-    if (_mask == RSBMaskHideNative) {
+    NSInteger mask = _mask;
+    if (mask == RSBMaskHideNative) {
         NSArray<UIView *> *bars = [self statusBarsNoOlderThan:0.0];
-        // Hiérarchie attendue absente => on n'affiche rien plutôt que deux barres.
+        // Pas de _UIStatusBar trouvée : repli sur le bandeau flou (jamais deux barres visibles).
         if (!bars.count && !_originalAlpha.count) {
-            [self noteHidden:@"mode experimental sans _UIStatusBar"];
-            _window.hidden = YES;
-            return;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ RSBLogE(@"_UIStatusBar introuvable : repli sur le bandeau flou"); });
+            mask = RSBMaskOpaque;
         }
-        for (UIView *v in bars) {
-            if (!nativeColor) nativeColor = [self nativeForeground:v];
-            if (v.alpha > 0.0) {
-                if (![_originalAlpha objectForKey:v]) [_originalAlpha setObject:@(v.alpha) forKey:v];
-                v.alpha = 0.0;
-            }
+        if (bars.count) {
+            nativeColor = [self hideNativeBars:bars];
+            [self startEnforcing];
         }
-    } else if (_originalAlpha.count) {
-        [self restoreNative];
     }
+    if (mask != RSBMaskHideNative && _originalAlpha.count) [self restoreNative];
 
     _window.hidden = NO; // jamais makeKeyAndVisible
     [self noteHidden:nil];
@@ -371,18 +434,22 @@ static NSInteger RSBPrefInt(NSString *key, NSInteger fallback) {
 
     BOOL dark = _theme == 2 ? NO : (_theme == 1 ? YES :
                 _window.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
-    // En bandeau opaque : sombre => fond noir/texte blanc, clair => l'inverse.
+    // Bandeau flou : texte noir en clair, blanc en sombre. Sans bandeau : couleur de la barre native.
     UIColor *fg = dark ? UIColor.whiteColor : UIColor.blackColor;
-    UIColor *bg = dark ? UIColor.blackColor : UIColor.whiteColor;
-    if (_mask != RSBMaskOpaque) bg = UIColor.clearColor;
-    if (_mask == RSBMaskHideNative && _theme == 0) fg = nativeColor ?: UIColor.whiteColor;
+    UIColor *bg = UIColor.clearColor;
+    if (mask == RSBMaskHideNative && _theme == 0) fg = nativeColor ?: UIColor.whiteColor;
 
     RSBState *state = [self currentState];
-    NSString *print = [NSString stringWithFormat:@"%@|%@|%@|%@", state.fingerprint,
-                       NSStringFromCGRect(frame), fg, bg];
+    NSString *print = [NSString stringWithFormat:@"%@|%@|%@|%ld|%d", state.fingerprint,
+                       NSStringFromCGRect(frame), fg, (long)mask, dark];
     if ([print isEqualToString:_lastFingerprint]) return; // rien à redessiner
     _lastFingerprint = print;
 
+    _blur.hidden = mask != RSBMaskOpaque;
+    _blur.frame = frame;
+    _blur.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+    _blur.effect = mask == RSBMaskOpaque
+        ? [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial] : nil;
     _bar.frame = frame;
     _bar.backgroundColor = bg;
     _bar.foreground = fg;
@@ -419,7 +486,7 @@ static void RSBStart(void) {
             RSBLogI(@"kill switch present au lancement : overlay en attente");
         }
         NSInteger failures = RSBBootFailures();
-        RSBLogI(@"---- chargement 0.3.1, %@ ----", NSProcessInfo.processInfo.operatingSystemVersionString);
+        RSBLogI(@"---- chargement 0.4.1, %@ ----", NSProcessInfo.processInfo.operatingSystemVersionString);
         if (failures > 0)
             RSBLogE(@"%ld demarrage(s) precedent(s) non stabilise(s) : voir CrashReporter", (long)failures);
         if (!RSBArmBootSentinel()) {
