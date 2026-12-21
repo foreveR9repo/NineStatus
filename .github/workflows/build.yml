@@ -1,0 +1,45 @@
+name: Build NineStatus
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Outils (ldid, dpkg, GNU make)
+        run: |
+          brew install ldid dpkg make xz
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Theos
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: SDK iOS 16.5
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$HOME/sdks"
+          git -C "$HOME/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          mv "$HOME/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+
+      - name: Compilation (rootless, arm64 + arm64e)
+        run: |
+          make clean package FINALPACKAGE=1 \
+            THEOS_PACKAGE_SCHEME=rootless \
+            TARGET=iphone:clang:16.5:16.0
+
+      - name: Verifier les architectures
+        run: |
+          mkdir x && dpkg-deb -x packages/*.deb x
+          find x -name '*.dylib' -exec lipo -info {} \;
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NineStatus-deb
+          path: packages/*.deb
+          if-no-files-found: error
